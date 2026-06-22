@@ -1,85 +1,118 @@
-const initSqlJs = require('sql.js');
+const { getDb } = require('../config/db');
 const fs = require('fs');
 const path = require('path');
 
-const dbPath = process.env.DATABASE_PATH || path.join(__dirname, '../../triage.sqlite');
+function calculateAccuracy() {
+  try {
+    const db = getDb();
+    
+    // Overall accuracy
+    const overallResult = db.exec(`
+      SELECT 
+        COUNT(*) as total_feedback,
+        SUM(is_match) as correct_predictions
+      FROM feedback
+    `);
 
-let db;
-let SQL;
+    const overallStats = overallResult[0] && overallResult[0].values[0] ? {
+      total_feedback: overallResult[0].values[0][0],
+      correct_predictions: overallResult[0].values[0][1] || 0
+    } : { total_feedback: 0, correct_predictions: 0 };
 
-// Initialize database
-async function initializeDatabase() {
-  SQL = await initSqlJs();
-  
-  // Load existing database or create new
-  if (fs.existsSync(dbPath)) {
-    const buffer = fs.readFileSync(dbPath);
-    db = new SQL.Database(buffer);
-  } else {
-    db = new SQL.Database();
+    const overallAccuracy = overallStats.total_feedback > 0
+      ? (overallStats.correct_predictions / overallStats.total_feedback) * 100
+      : 0;
+
+    // Per-category accuracy
+    const categoryResult = db.exec(`
+      SELECT 
+        ai_category,
+        COUNT(*) as total,
+        SUM(CASE WHEN ai_category = human_category THEN 1 ELSE 0 END) as correct
+      FROM feedback
+      GROUP BY ai_category
+    `);
+
+    const categoryAccuracy = [];
+    if (categoryResult[0]) {
+      categoryResult[0].values.forEach(row => {
+        const total = row[1];
+        const correct = row[2] || 0;
+        categoryAccuracy.push({
+          category: row[0],
+          total: total,
+          correct: correct,
+          accuracy: parseFloat(((correct / total) * 100).toFixed(2))
+        });
+      });
+    }
+
+    // Priority accuracy
+    const priorityResult = db.exec(`
+      SELECT 
+        ai_priority,
+        COUNT(*) as total,
+        SUM(CASE WHEN ai_priority = human_priority THEN 1 ELSE 0 END) as correct
+      FROM feedback
+      GROUP BY ai_priority
+    `);
+
+    const priorityAccuracy = [];
+    if (priorityResult[0]) {
+      priorityResult[0].values.forEach(row => {
+        const total = row[1];
+        const correct = row[2] || 0;
+        priorityAccuracy.push({
+          priority: row[0],
+          total: total,
+          correct: correct,
+          accuracy: parseFloat(((correct / total) * 100).toFixed(2))
+        });
+      });
+    }
+
+    // Confusion matrix for categories
+    const confusionResult = db.exec(`
+      SELECT 
+        ai_category,
+        human_category,
+        COUNT(*) as count
+      FROM feedback
+      GROUP BY ai_category, human_category
+    `);
+
+    const confusionMatrix = [];
+    if (confusionResult[0]) {
+      confusionResult[0].values.forEach(row => {
+        confusionMatrix.push({
+          ai_category: row[0],
+          human_category: row[1],
+          count: row[2]
+        });
+      });
+    }
+
+    const report = {
+      timestamp: new Date().toISOString(),
+      overall_accuracy: parseFloat(overallAccuracy.toFixed(2)),
+      total_feedback_samples: overallStats.total_feedback,
+      correct_predictions: overallStats.correct_predictions,
+      category_accuracy: categoryAccuracy,
+      priority_accuracy: priorityAccuracy,
+      confusion_matrix: confusionMatrix
+    };
+
+    // Save to JSON file
+    const outputPath = path.join(__dirname, '../../accuracy_report.json');
+    fs.writeFileSync(outputPath, JSON.stringify(report, null, 2));
+
+    return report;
+  } catch (error) {
+    console.error('Error calculating accuracy:', error);
+    throw new Error(`Failed to calculate accuracy: ${error.message}`);
   }
-
-  // Create tables
-  db.run(`
-    CREATE TABLE IF NOT EXISTS triage_results (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      ticket_id TEXT NOT NULL UNIQUE,
-      subject TEXT NOT NULL,
-      body TEXT NOT NULL,
-      category TEXT NOT NULL,
-      priority TEXT NOT NULL,
-      confidence REAL,
-      processing_time REAL,
-      tokens_used INTEGER,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    );
-  `);
-
-  db.run(`
-    CREATE TABLE IF NOT EXISTS feedback (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      triage_id INTEGER NOT NULL,
-      ai_category TEXT NOT NULL,
-      ai_priority TEXT NOT NULL,
-      human_category TEXT NOT NULL,
-      human_priority TEXT NOT NULL,
-      is_match INTEGER DEFAULT 0,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (triage_id) REFERENCES triage_results(id)
-    );
-  `);
-
-  db.run(`
-    CREATE TABLE IF NOT EXISTS batch_stats (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      tickets_processed INTEGER NOT NULL,
-      total_processing_time REAL NOT NULL,
-      total_tokens_used INTEGER NOT NULL,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    );
-  `);
-
-  // Save to file
-  saveDatabase();
-
-  console.log('Database initialized successfully');
-}
-
-function saveDatabase() {
-  const data = db.export();
-  const buffer = Buffer.from(data);
-  fs.writeFileSync(dbPath, buffer);
-}
-
-function getDb() {
-  if (!db) {
-    throw new Error('Database not initialized. Call initializeDatabase() first.');
-  }
-  return db;
 }
 
 module.exports = {
-  initializeDatabase,
-  getDb,
-  saveDatabase
+  calculateAccuracy
 };
